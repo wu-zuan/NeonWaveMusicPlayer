@@ -630,33 +630,64 @@ export async function startServices() {
     console.warn('[Main] YouTube returned 429; pausing YouTube lookups for 15 minutes')
   }
 
-  rpc.handle('search:youtube', async (_, query, pagesToLoad = 1) => {
-    try {
-      const pages = Math.max(1, Math.min(Number(pagesToLoad) || 1, 5))
-      const cacheKey = `${pages}|${query}`
-      const cached = readYoutubeCache(ytSearchCache, cacheKey)
-      if (cached) return cached
-      throwIfYoutubeBackingOff()
-      const ytSearch = createRequire(import.meta.url)('yt-search')
-      const r = await ytSearch({ query, pages })
-      if (!r || !r.videos) return []
-      
-      const results = r.videos.map((v: any) => ({
-        id: v.videoId,
-        title: v.title,
-        artist: v.author?.name || 'Unknown',
-        duration: v.seconds,
-        thumbnail: v.thumbnail || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
-        url: v.url
-      }))
+  const searchWithYtSearch = async (query: string, pages: number) => {
+    const ytSearch = createRequire(import.meta.url)('yt-search')
+    const r = await ytSearch({ query, pages })
+    return (r?.videos ?? []).map((v: any) => ({
+      id: v.videoId,
+      title: v.title,
+      artist: v.author?.name || 'Unknown',
+      duration: v.seconds,
+      thumbnail: v.thumbnail || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+      url: v.url
+    }))
+  }
 
-      ytSearchCache.set(cacheKey, { at: Date.now(), value: results })
-      return results
+  const searchWithYtDlp = async (query: string, pages: number) => {
+    const yt = await getYtDlp()
+    const stdout = await yt.execPromise([`ytsearch${pages * 20}:${query}`, '--flat-playlist', '--dump-single-json', '--no-warnings'])
+    const entries: any[] = JSON.parse(stdout).entries ?? []
+    return entries
+      .filter((v) => v?.id && v.live_status !== 'is_upcoming')
+      .map((v) => ({
+        id: v.id,
+        title: v.title,
+        artist: v.channel || v.uploader || 'Unknown',
+        duration: v.duration || 0,
+        thumbnail: `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+        url: v.url || `https://www.youtube.com/watch?v=${v.id}`
+      }))
+  }
+
+  rpc.handle('search:youtube', async (_, query, pagesToLoad = 1) => {
+    const pages = Math.max(1, Math.min(Number(pagesToLoad) || 1, 5))
+    const cacheKey = `${pages}|${query}`
+    const cached = readYoutubeCache(ytSearchCache, cacheKey)
+    if (cached) return cached
+    throwIfYoutubeBackingOff()
+
+    let results: unknown[] = []
+    let firstError: unknown
+    try {
+      results = await searchWithYtSearch(query, pages)
     } catch (e) {
+      firstError = e
       noteYoutubeError(e)
-      console.error("yt-search error:", e)
-      return []
+      console.warn('[Main] yt-search failed; falling back to yt-dlp:', getErrorMessage(e))
     }
+
+    if (results.length === 0) {
+      try {
+        results = await searchWithYtDlp(query, pages)
+      } catch (e) {
+        noteYoutubeError(e)
+        console.error('yt-dlp search error:', e)
+        if (firstError) throw e
+      }
+    }
+
+    if (results.length > 0) ytSearchCache.set(cacheKey, { at: Date.now(), value: results })
+    return results
   })
 
   const fetchYoutubeInfoJson = async (yt: Pick<YtDlpWrapType, 'execPromise'>, url: string, runtimeArgs: string[]) => {
